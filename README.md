@@ -107,23 +107,21 @@ python tools/build_demo_data.py --source D:\path\bfq_daily.sqlite3 --visible-day
 
 仓库自带 `.github/workflows/pages.yml`，推送到 GitHub 后 Actions 会自动部署 Pages，无需任何构建配置。
 
-1. 在 GitHub 上创建（或重命名）仓库为 `s1_simulator`，站点地址即为 `https://<用户名>.github.io/s1_simulator/`。
-2. 将本目录推送到该仓库的 `main` 分支。
-3. 在仓库 `Settings` -> `Pages` 中把 `Build and deployment` 的 `Source` 设置为 `GitHub Actions`。
-4. 等待 Actions 工作流完成部署。
+线上地址：<https://s1simulator.github.io/>，对应组织站点仓库 `s1simulator/s1simulator.github.io`。
 
-命令行示例（需要具有仓库写权限的凭据，例如 `gh auth login` 之后）：
+部署步骤（首次配置已完成，之后每次推送 `main` 自动重新部署）：
+
+1. 仓库 `Settings` -> `Pages` 中把 `Build and deployment` 的 `Source` 设置为 `GitHub Actions`。
+2. 将本仓库推送到 `s1simulator/s1simulator.github.io` 的 `main` 分支。
+3. 等待 Actions 工作流完成部署。
+
+命令行示例：
 
 ```powershell
-# 方式一：新建 s1_simulator 仓库并推送
-gh repo create s1_simulator --public --source=. --remote=s1_simulator --push
-
-# 方式二：把现有仓库重命名为 s1_simulator 后推送（旧地址会自动重定向）
-# gh repo rename s1_simulator
-git push origin main
+git push origin main   # origin = git@github.com:s1simulator/s1simulator.github.io.git
 ```
 
-推送后在仓库 `Settings` -> `Pages` 选择 Source 为 `GitHub Actions` 即可，工作流会在每次 push 到 `main` 时自动重新部署。
+`wezh/s1-fit` 保留为镜像仓库（remote 名 `wezh`）；如需在 `https://wezh.github.io/s1-fit/` 同步上线，在该仓库 `Settings` -> `Pages` 把 Source 设为 `GitHub Actions` 即可。
 
 页面依赖 jsDelivr 上的 Pyodide 和 Lightweight Charts，因此访问端需要联网并使用支持 `DecompressionStream` 的现代浏览器。
 
