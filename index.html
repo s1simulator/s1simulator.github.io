@@ -41,7 +41,7 @@
   <header><h1>S1 Formula Demo</h1><span class="sub">浏览器内运行 Python · 最近一年日线</span></header>
   <main>
     <div class="toolbar">
-      <label>股票代码<input id="symbol" list="symbols" value="AAPL" autocomplete="off"><datalist id="symbols"></datalist></label>
+      <label>股票代码 / 名称<input id="symbol" list="symbols" value="AAPL" placeholder="如 600519、513130.SH、0700.HK、腾讯" autocomplete="off"><datalist id="symbols"></datalist></label>
       <label>开始日期<input id="start-date" type="date"></label>
       <label>截止日期<input id="end-date" type="date"></label>
       <button id="run" disabled>计算</button>
@@ -55,7 +55,7 @@
     </div>
     <div id="chart"></div>
   </main>
-  <footer>数据仅用于公式演示，不构成投资建议。在线行情由浏览器直接读取，不会上传股票选择或行情数据。</footer>
+  <footer>数据仅用于公式演示，不构成投资建议。内置行情为美股日线；A 股（沪/深/北）与港股由浏览器直接读取东方财富、新浪、腾讯公开接口，不会上传股票选择或行情数据。</footer>
   <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
   <script src="https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide.js"></script>
   <script type="module" src="./web/app.js"></script>
