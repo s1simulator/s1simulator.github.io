@@ -852,16 +852,22 @@ async function fetchLatestAndCalculate() {
   }
 }
 
+function todayIso() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
 async function initialize() {
   const response = await fetch('./data/manifest.json');
   if (!response.ok) throw new Error(`清单加载失败: HTTP ${response.status}`);
   manifest = await response.json();
+  const latestEnd = manifest.latest > todayIso() ? manifest.latest : todayIso();
   startDateInput.min = manifest.cutoff;
-  startDateInput.max = manifest.latest;
+  startDateInput.max = latestEnd;
   startDateInput.value = manifest.cutoff;
   endDateInput.min = manifest.cutoff;
-  endDateInput.max = manifest.latest;
-  endDateInput.value = manifest.latest;
+  endDateInput.max = latestEnd;
+  endDateInput.value = latestEnd;
   datalist.replaceChildren(...manifest.symbols.map(symbol => Object.assign(document.createElement('option'), { value: symbol })));
   datalistKeys.clear();
   manifest.symbols.forEach(symbol => datalistKeys.add(symbol));
@@ -957,11 +963,10 @@ async function fillMissingNames(entries) {
   }));
 }
 
-// 截止日期保持默认值时按“最新行情”处理，在线股票使用各自最新一根 K 线；
+// 截止日期默认为当天：截断不减少任何可用行情，每只股票自然使用其最新一根 K 线；
 // 用户修改过截止日期则所有截图统一截止到该日期。
 function batchEndDate() {
-  const value = endDateInput.value;
-  return value && value !== manifest.latest ? value : '9999-12-31';
+  return endDateInput.value || '9999-12-31';
 }
 
 async function buildBatchImage(entry) {
