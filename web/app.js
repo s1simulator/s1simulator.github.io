@@ -9,6 +9,16 @@ const showSignals = document.querySelector('#show-signals');
 const showRemoved = document.querySelector('#show-removed');
 const showNumbers = document.querySelector('#show-numbers');
 const chartNode = document.querySelector('#chart');
+const batchButton = document.querySelector('#batch');
+const batchModal = document.querySelector('#batch-modal');
+const batchText = document.querySelector('#batch-text');
+const batchStartButton = document.querySelector('#batch-start');
+const batchCloseButton = document.querySelector('#batch-close');
+const batchProgress = document.querySelector('#batch-progress');
+const batchErrors = document.querySelector('#batch-errors');
+const batchResults = document.querySelector('#batch-results');
+const batchFooter = document.querySelector('#batch-footer');
+const batchSaveButton = document.querySelector('#batch-save');
 
 let pyodide;
 let manifest;
@@ -665,8 +675,7 @@ function trimPayload(payload, endDate) {
   ]));
 }
 
-function visibleResult(result) {
-  const startDate = startDateInput.value || manifest.cutoff;
+function sliceResultForRange(result, startDate) {
   const visible = items => items.filter(item => item.time >= startDate);
   return {
     bars: visible(result.bars),
@@ -677,30 +686,45 @@ function visibleResult(result) {
   };
 }
 
-function render() {
-  if (!currentResult) return;
-  if (resizeObserver) resizeObserver.disconnect();
-  if (chart) chart.remove();
-  chart = LightweightCharts.createChart(chartNode, {
-    width: chartNode.clientWidth,
-    height: chartNode.clientHeight,
+function visibleResult(result) {
+  return sliceResultForRange(result, startDateInput.value || manifest.cutoff);
+}
+
+function baseChartOptions(width, height) {
+  return {
+    width,
+    height,
     layout: { background: { color: '#ffffff' }, textColor: '#34404c' },
     grid: { vertLines: { color: '#eef1f4' }, horzLines: { color: '#eef1f4' } },
     rightPriceScale: { borderColor: '#dce2e8' },
     timeScale: { borderColor: '#dce2e8', timeVisible: true },
     crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
-  });
-  const candles = chart.addCandlestickSeries({
+  };
+}
+
+function candleSeriesOptions() {
+  return {
     upColor: '#00897b', downColor: '#d84343', borderVisible: false,
     wickUpColor: '#00897b', wickDownColor: '#d84343',
-  });
-  candles.setData(currentResult.bars);
+  };
+}
+
+function collectMarkers(sliced) {
   const markers = [];
-  if (showSignals.checked) markers.push(...currentResult.markers);
-  if (showRemoved.checked) markers.push(...currentResult.removedMarkers);
-  if (showNumbers.checked) markers.push(...currentResult.numbers);
-  markers.sort((a, b) => a.time.localeCompare(b.time) || a.text.localeCompare(b.text));
-  candles.setMarkers(markers);
+  if (showSignals.checked) markers.push(...sliced.markers);
+  if (showRemoved.checked) markers.push(...sliced.removedMarkers);
+  if (showNumbers.checked) markers.push(...sliced.numbers);
+  return markers.sort((a, b) => a.time.localeCompare(b.time) || a.text.localeCompare(b.text));
+}
+
+function render() {
+  if (!currentResult) return;
+  if (resizeObserver) resizeObserver.disconnect();
+  if (chart) chart.remove();
+  chart = LightweightCharts.createChart(chartNode, baseChartOptions(chartNode.clientWidth, chartNode.clientHeight));
+  const candles = chart.addCandlestickSeries(candleSeriesOptions());
+  candles.setData(currentResult.bars);
+  candles.setMarkers(collectMarkers(currentResult));
   chart.timeScale().fitContent();
   resizeObserver = new ResizeObserver(([entry]) => {
     chart.applyOptions({
@@ -856,8 +880,284 @@ async function initialize() {
   pyodide.runPython("import sys\nsys.path.insert(0, '/home/pyodide')");
   runButton.disabled = false;
   loadLatestButton.disabled = false;
+  batchButton.disabled = false;
   setStatus(`${manifest.symbols.length.toLocaleString()} 只美股已就绪，另支持 A股/港股 在线行情`);
   await calculate();
+}
+
+// ---- 批量查找截图 ----
+
+const BATCH_CHART_WIDTH = 960;
+const BATCH_CHART_HEIGHT = 400;
+const BATCH_MAX_SYMBOLS = 30;
+let batchHost = null;
+let batchRunning = false;
+let batchAbort = false;
+const batchImages = [];
+const batchCache = new Map();
+
+function getBatchHost() {
+  if (!batchHost) {
+    batchHost = document.createElement('div');
+    batchHost.id = 'batch-chart-host';
+    document.body.append(batchHost);
+  }
+  return batchHost;
+}
+
+function splitBatchInput(raw) {
+  const tokens = [...new Set(raw.split(/[\s,，;；]+/).map(token => token.trim().toUpperCase()).filter(Boolean))];
+  return { tokens: tokens.slice(0, BATCH_MAX_SYMBOLS), truncated: tokens.length > BATCH_MAX_SYMBOLS };
+}
+
+function minusMonths(isoDate, months) {
+  const date = new Date(`${isoDate}T00:00:00Z`);
+  const day = date.getUTCDate();
+  date.setUTCDate(1);
+  date.setUTCMonth(date.getUTCMonth() - months);
+  const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+  date.setUTCDate(Math.min(day, lastDay));
+  return date.toISOString().slice(0, 10);
+}
+
+async function resolveBatchSymbol(raw) {
+  if (manifest.symbols.includes(raw)) {
+    return { raw, code: raw, name: null, payload: await loadSymbol(raw), sourceKey: 'embedded' };
+  }
+  const result = await fetchLatestForInput(raw);
+  return {
+    raw,
+    code: result.canonicalKey || raw,
+    name: result.name || null,
+    payload: result.payload,
+    sourceKey: `${result.source}:${result.market}:${result.latest}`,
+  };
+}
+
+// 内置清单只有代码没有名称；缺失的名称用搜索接口补一次，失败时截图只显示代码。
+async function fillMissingNames(entries) {
+  await Promise.all(entries.filter(entry => !entry.name).map(async entry => {
+    const queries = [entry.raw];
+    const digits = parseCodeInput(entry.raw);
+    if (digits) {
+      queries.push(digits.kind === 'hk' ? digits.code.padStart(5, '0') : digits.code);
+    }
+    for (const query of queries) {
+      try {
+        const candidates = await lookupNameCandidates(query);
+        const named = candidates.find(candidate => candidate.name);
+        if (named) {
+          entry.name = named.name;
+          return;
+        }
+      } catch (_error) {
+        // 尝试下一个查询形式
+      }
+    }
+  }));
+}
+
+// 截止日期保持默认值时按“最新行情”处理，在线股票使用各自最新一根 K 线；
+// 用户修改过截止日期则所有截图统一截止到该日期。
+function batchEndDate() {
+  const value = endDateInput.value;
+  return value && value !== manifest.latest ? value : '9999-12-31';
+}
+
+async function buildBatchImage(entry) {
+  const end = batchEndDate();
+  const cacheKey = `${entry.code}:${entry.sourceKey}:${end}`;
+  let full = batchCache.get(cacheKey);
+  if (!full) {
+    const payload = trimPayload(entry.payload, end);
+    if (!payload.d.length) throw new Error('截止日期早于可用行情');
+    pyodide.globals.set('payload_json', JSON.stringify(payload));
+    const output = await pyodide.runPythonAsync('from s1demo import calculate_json\ncalculate_json(payload_json)');
+    full = JSON.parse(output);
+    batchCache.set(cacheKey, full);
+  }
+  const lastDate = full.bars.at(-1).time;
+  const start = minusMonths(lastDate, 3);
+  const sliced = sliceResultForRange(full, start);
+  if (!sliced.bars.length) throw new Error('查询区间内没有行情');
+  const title = entry.name ? `${entry.code} ${entry.name}` : entry.code;
+  const url = drawBatchChart(sliced, start, lastDate, title, `${start} ~ ${lastDate}`);
+  return { entry, url, start, end: lastDate };
+}
+
+function drawBatchChart(sliced, start, end, title, rangeText) {
+  const chart = LightweightCharts.createChart(getBatchHost(), baseChartOptions(BATCH_CHART_WIDTH, BATCH_CHART_HEIGHT));
+  const candles = chart.addCandlestickSeries(candleSeriesOptions());
+  candles.setData(sliced.bars);
+  candles.setMarkers(collectMarkers(sliced));
+  chart.timeScale().setVisibleRange({ from: start, to: end });
+  const shot = chart.takeScreenshot();
+  chart.remove();
+  return composeLabeledImage(shot, title, rangeText);
+}
+
+function composeLabeledImage(chartCanvas, title, rangeText) {
+  const scale = chartCanvas.width / BATCH_CHART_WIDTH;
+  const labelHeight = Math.round(46 * scale);
+  const output = document.createElement('canvas');
+  output.width = chartCanvas.width;
+  output.height = chartCanvas.height + labelHeight;
+  const context = output.getContext('2d');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, output.width, output.height);
+  context.textBaseline = 'middle';
+  context.fillStyle = '#18212b';
+  context.font = `600 ${Math.round(19 * scale)}px Inter, "Segoe UI", sans-serif`;
+  context.fillText(title, Math.round(14 * scale), labelHeight * 0.5);
+  context.fillStyle = '#66717d';
+  context.font = `${Math.round(15 * scale)}px Inter, "Segoe UI", sans-serif`;
+  context.textAlign = 'right';
+  context.fillText(rangeText, output.width - Math.round(14 * scale), labelHeight * 0.5);
+  context.textAlign = 'left';
+  context.drawImage(chartCanvas, 0, labelHeight);
+  return output.toDataURL('image/png');
+}
+
+function appendBatchItem(item) {
+  const wrap = document.createElement('div');
+  wrap.className = 'batch-item';
+  const image = document.createElement('img');
+  image.src = item.url;
+  image.alt = `${item.entry.code} ${item.start} ~ ${item.end}`;
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const label = document.createElement('span');
+  label.textContent = `${item.entry.code}${item.entry.name ? ' · ' + item.entry.name : ''}`;
+  const link = document.createElement('a');
+  link.href = item.url;
+  link.download = `${item.entry.code.replace(/[^\w.-]+/g, '_')}.png`;
+  link.textContent = '下载 PNG';
+  meta.append(label, link);
+  wrap.append(image, meta);
+  batchResults.append(wrap);
+}
+
+async function mapWithConcurrency(items, limit, task) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await task(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function setBatchProgress(message) {
+  batchProgress.hidden = !message;
+  batchProgress.textContent = message;
+}
+
+function renderBatchErrors(messages) {
+  batchErrors.hidden = !messages.length;
+  batchErrors.textContent = messages.join('\n');
+}
+
+function openBatchModal() {
+  if (!batchText.value.trim()) batchText.value = symbolInput.value.trim();
+  batchStartButton.disabled = !batchText.value.trim();
+  batchModal.hidden = false;
+  batchText.focus();
+}
+
+function closeBatchModal() {
+  if (batchRunning) batchAbort = true;
+  batchModal.hidden = true;
+}
+
+async function runBatch() {
+  const { tokens, truncated } = splitBatchInput(batchText.value);
+  if (!tokens.length) {
+    renderBatchErrors(['请先输入至少一个股票代码或名称']);
+    return;
+  }
+  batchRunning = true;
+  batchAbort = false;
+  batchImages.length = 0;
+  batchResults.replaceChildren();
+  renderBatchErrors(truncated ? [`一次最多处理 ${BATCH_MAX_SYMBOLS} 个代码，仅处理前 ${BATCH_MAX_SYMBOLS} 个`] : []);
+  batchFooter.hidden = true;
+  batchStartButton.disabled = true;
+  batchButton.disabled = true;
+  runButton.disabled = true;
+  loadLatestButton.disabled = true;
+  const failures = [];
+  try {
+    let resolvedCount = 0;
+    const resolved = await mapWithConcurrency(tokens, 4, async token => {
+      const result = { token };
+      resolvedCount += 1;
+      setBatchProgress(`正在读取行情 ${token}（${resolvedCount}/${tokens.length}）...`);
+      try {
+        result.entry = await resolveBatchSymbol(token);
+      } catch (error) {
+        result.error = error.message || String(error);
+      }
+      return result;
+    });
+    const entries = resolved.filter(result => result.entry).map(result => result.entry);
+    for (const result of resolved) {
+      if (result.error) failures.push(`${result.token}：${result.error}`);
+    }
+    setBatchProgress(`已找到 ${entries.length} 只，正在补充股票名称...`);
+    await fillMissingNames(entries);
+    for (let index = 0; index < entries.length; index += 1) {
+      if (batchAbort) break;
+      const entry = entries[index];
+      setBatchProgress(`正在计算 ${entry.code}（${index + 1}/${entries.length}）...`);
+      try {
+        const item = await buildBatchImage(entry);
+        batchImages.push(item);
+        appendBatchItem(item);
+      } catch (error) {
+        failures.push(`${entry.code || entry.raw}：${error.message || String(error)}`);
+      }
+    }
+  } finally {
+    batchRunning = false;
+    renderBatchErrors(failures);
+    if (batchAbort) setBatchProgress(`已停止，已生成 ${batchImages.length} 张截图`);
+    else setBatchProgress('');
+    batchFooter.hidden = !batchImages.length;
+    batchStartButton.disabled = !batchText.value.trim();
+    batchButton.disabled = false;
+    runButton.disabled = false;
+    loadLatestButton.disabled = false;
+  }
+}
+
+async function saveStitchedBatchImage() {
+  if (!batchImages.length) return;
+  const images = await Promise.all(batchImages.map(item => new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('截图解码失败'));
+    image.src = item.url;
+  })));
+  const gap = Math.round(12 * (images[0].width / BATCH_CHART_WIDTH));
+  const output = document.createElement('canvas');
+  output.width = Math.max(...images.map(image => image.width));
+  output.height = images.reduce((sum, image) => sum + image.height, 0) + gap * (images.length - 1);
+  const context = output.getContext('2d');
+  context.fillStyle = '#eef1f4';
+  context.fillRect(0, 0, output.width, output.height);
+  let offset = 0;
+  for (const image of images) {
+    context.drawImage(image, 0, offset);
+    offset += image.height + gap;
+  }
+  const link = document.createElement('a');
+  link.download = `s1-batch-${new Date().toISOString().slice(0, 10)}.png`;
+  link.href = output.toDataURL('image/png');
+  link.click();
 }
 
 runButton.addEventListener('click', calculate);
@@ -868,4 +1168,11 @@ startDateInput.addEventListener('change', calculate);
 showSignals.addEventListener('change', render);
 showRemoved.addEventListener('change', render);
 showNumbers.addEventListener('change', render);
+batchButton.addEventListener('click', openBatchModal);
+batchStartButton.addEventListener('click', runBatch);
+batchCloseButton.addEventListener('click', closeBatchModal);
+batchSaveButton.addEventListener('click', saveStitchedBatchImage);
+batchText.addEventListener('input', () => { batchStartButton.disabled = !batchText.value.trim(); });
+batchModal.addEventListener('click', event => { if (event.target === batchModal && !batchRunning) closeBatchModal(); });
+document.addEventListener('keydown', event => { if (event.key === 'Escape' && !batchModal.hidden) closeBatchModal(); });
 initialize().catch(error => setStatus(error.message || String(error), true));
