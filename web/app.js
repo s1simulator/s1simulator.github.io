@@ -769,12 +769,15 @@ async function calculate() {
   const raw = symbolInput.value.trim().toUpperCase();
   if (!raw) return setStatus('请输入股票代码或名称', true);
   let onlineSource = findOnlinePayload(raw);
-  if (!onlineSource && !manifest.symbols.includes(raw)) {
-    if (failedOnlineInputs.has(raw)) {
-      return setStatus(`在线行情没有找到 ${raw}，可点击「读取最新行情」重试`, true);
-    }
-    await fetchLatestAndCalculate();
-    return;
+  const inManifest = manifest.symbols.includes(raw);
+  if (!onlineSource && !failedOnlineInputs.has(raw)) {
+    // 美股内置清单与清单外代码一致：默认读取在线行情，同步到最新交易日
+    const fetched = await fetchLatestAndCalculate(raw);
+    if (fetched) return;
+    if (!inManifest) return;
+    // 内置清单代码在线读取失败，回落到仓库分片
+  } else if (!onlineSource && !inManifest) {
+    return setStatus(`在线行情没有找到 ${raw}，可点击「读取最新行情」重试`, true);
   }
   if (startDateInput.value > endDateInput.value) return setStatus('开始日期不能晚于截止日期', true);
   runButton.disabled = true;
@@ -813,8 +816,7 @@ async function calculate() {
   }
 }
 
-async function fetchLatestAndCalculate() {
-  const raw = symbolInput.value.trim().toUpperCase();
+async function fetchLatestAndCalculate(raw = symbolInput.value.trim().toUpperCase()) {
   if (!raw) {
     setStatus('请输入股票代码或名称', true);
     return false;
@@ -887,7 +889,7 @@ async function initialize() {
   runButton.disabled = false;
   loadLatestButton.disabled = false;
   batchButton.disabled = false;
-  setStatus(`${manifest.symbols.length.toLocaleString()} 只美股已就绪，另支持 A股/港股 在线行情`);
+  setStatus(`在线行情就绪：美股、A股、港股（美股另内置 ${manifest.symbols.length.toLocaleString()} 只离线备用）`);
   await calculate();
 }
 
@@ -927,17 +929,25 @@ function minusMonths(isoDate, months) {
 }
 
 async function resolveBatchSymbol(raw) {
-  if (manifest.symbols.includes(raw)) {
-    return { raw, code: raw, name: null, payload: await loadSymbol(raw), sourceKey: 'embedded' };
+  const inManifest = manifest.symbols.includes(raw);
+  if (!failedOnlineInputs.has(raw)) {
+    try {
+      const result = await fetchLatestForInput(raw);
+      return {
+        raw,
+        code: result.canonicalKey || raw,
+        name: result.name || null,
+        payload: result.payload,
+        sourceKey: `${result.source}:${result.market}:${result.latest}`,
+      };
+    } catch (error) {
+      if (!inManifest) throw error;
+      // 内置清单代码在线读取失败，回落到离线分片
+    }
+  } else if (!inManifest) {
+    throw new Error(`在线行情没有找到 ${raw}`);
   }
-  const result = await fetchLatestForInput(raw);
-  return {
-    raw,
-    code: result.canonicalKey || raw,
-    name: result.name || null,
-    payload: result.payload,
-    sourceKey: `${result.source}:${result.market}:${result.latest}`,
-  };
+  return { raw, code: raw, name: null, payload: await loadSymbol(raw), sourceKey: 'embedded' };
 }
 
 // 内置清单只有代码没有名称；缺失的名称用搜索接口补一次，失败时截图只显示代码。
